@@ -127,6 +127,57 @@ class ApprovalStatusResponse(BaseModel):
     issues: list[GapIssue] = Field(default_factory=list)
 
 
+class RenewalQuery(BaseModel):
+    """续签催办清单查询参数（GET /renewals 的查询参数）。"""
+
+    gallery_id: str = Field(..., min_length=1, max_length=64, examples=["branch-sh"])
+    check_date: date = Field(..., examples=["2026-12-07"])
+    deadline: date = Field(..., examples=["2026-12-31"])
+
+    @model_validator(mode="after")
+    def _check_dates(self) -> "RenewalQuery":
+        if self.deadline < self.check_date:
+            raise ValueError("催办截止日不能早于核对日")
+        return self
+
+
+class RenewalItemOut(BaseModel):
+    """续签清单中的一条：某馆某图在截止日当天或之前断档。"""
+
+    gallery_id: str
+    image_id: str
+    first_missing_date: date
+
+
+class RenewalListOut(BaseModel):
+    """续签催办清单（同一时点快照计算）。"""
+
+    gallery_id: str
+    check_date: date
+    deadline: date
+    computed_at: str
+    items: list[RenewalItemOut] = Field(default_factory=list)
+
+
+class RenewalRefreshRequest(BaseModel):
+    """手动触发续签清单增量刷新（可选的维护接口；GET 查询时也会自动刷新）。"""
+
+    gallery_id: str | None = Field(
+        None, min_length=1, max_length=64, examples=["branch-sh"]
+    )
+
+
+class RenewalRefreshedPairOut(BaseModel):
+    gallery_id: str
+    image_id: str
+    segment_count: int
+
+
+class RenewalRefreshOut(BaseModel):
+    refreshed_pairs: list[RenewalRefreshedPairOut] = Field(default_factory=list)
+    computed_at: str
+
+
 class LicenseOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

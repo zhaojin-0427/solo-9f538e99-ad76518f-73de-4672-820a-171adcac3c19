@@ -5,6 +5,8 @@
 POST   /licenses              登记一张照片在一个馆的许可
 GET    /licenses              查看许可（含已作废）
 POST   /licenses/{id}/void   作废误录许可
+GET    /renewals              按馆号、核对日、催办截止日查续签催办清单
+POST   /renewals/refresh      手动触发续签清单增量刷新（查询时也会自动刷新）
 POST   /approvals             提交展期核准申请并自动排期
 GET    /approvals             列出全部核准单
 GET    /approvals/{order_id}  凭原单号查原排期与当前状态
@@ -15,10 +17,12 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 from datetime import date
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from .database import NoScheduleError, NotFoundError, Repository
 from .models import (
@@ -28,6 +32,12 @@ from .models import (
     GapIssue,
     LicenseCreate,
     LicenseOut,
+    RenewalItemOut,
+    RenewalListOut,
+    RenewalQuery,
+    RenewalRefreshOut,
+    RenewalRefreshRequest,
+    RenewalRefreshedPairOut,
     SlotChoiceOut,
     VoidedLicenseOut,
 )
@@ -45,9 +55,11 @@ app = FastAPI(
     description=(
         "几家分馆共用同一版线上图录连续展出。登记照片许可（首尾都算），"
         "提交参展馆、版位首选/备图与展期要求后自动择优排期，"
-        "许可作废后可凭原单号复核原单是否仍然有效。"
+        "许可作废后可凭原单号复核原单是否仍然有效；"
+        "并可按馆号、核对日和催办截止日查询续签催办清单（只列核对日有许可、"
+        "截止日当天或之前断档的照片）。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -73,6 +85,17 @@ async def not_found_handler(_: Request, exc: NotFoundError) -> JSONResponse:
     return JSONResponse(
         status_code=404,
         content={"detail": str(exc), "code": "NOT_FOUND"},
+    )
+
+
+@app.exception_handler(ValidationError)
+async def query_model_validation_handler(
+    _: Request, exc: ValidationError
+) -> JSONResponse:
+    """GET 查询参数模型（Depends 注入）的校验错误统一转成 422，与请求体口径一致。"""
+    return JSONResponse(
+        status_code=422,
+        content={"detail": jsonable_encoder(exc.errors())},
     )
 
 
@@ -107,6 +130,64 @@ def void_license(license_id: int, request: Request) -> VoidedLicenseOut:
     """作废误录许可。返回受影响（需要复核）的核准单号。"""
     result = get_repo(request).void_license(license_id)
     return VoidedLicenseOut(**result)
+
+
+# ---------------------------------------------------------------------------
+# 续签催办清单
+# ---------------------------------------------------------------------------
+
+@app.get(
+    "/renewals",
+    response_model=RenewalListOut,
+    tags=["续签催办"],
+    responses={422: {"description": "参数校验失败（如截止日早于核对日）"}},
+)
+def renewal_list(
+    request: Request, query: Annotated[RenewalQuery, Depends()]
+) -> RenewalListOut:
+    """按馆号、核对日和催办截止日查续签清单。
+
+    只列出**核对日当天仍有许可**、且会在**催办截止日当天或之前**断档的照片；
+    每条给出图号和从核对日起第一次缺许可的日期。许可重叠或到期次日接上都算连续。
+
+    清单按物化的合并许可区间计算：刷新时只为“尚未整理或许可有变”的馆 / 图组合
+    重读原始明细；刷新与读取在同一写事务内完成，整份清单对应同一时点已入账的
+    许可。事务期间的补录 / 作废会阻塞到本次查询提交后入账，并由之后的新查询看到。
+    """
+    repo = get_repo(request)
+    result = repo.renewal_list(
+        gallery_id=query.gallery_id,
+        check_date=query.check_date,
+        deadline=query.deadline,
+    )
+    return RenewalListOut(
+        gallery_id=result["gallery_id"],
+        check_date=result["check_date"],
+        deadline=result["deadline"],
+        computed_at=result["computed_at"],
+        items=[RenewalItemOut(**item) for item in result["items"]],
+    )
+
+
+@app.post(
+    "/renewals/refresh",
+    response_model=RenewalRefreshOut,
+    tags=["续签催办"],
+)
+def refresh_renewals(
+    payload: RenewalRefreshRequest, request: Request
+) -> RenewalRefreshOut:
+    """手动触发续签清单增量刷新（GET `/renewals` 查询时也会自动刷新）。
+
+    只重读“尚未整理或许可有变”的馆 / 图组合并合并区间；不传馆号则全量增量扫描。
+    """
+    result = get_repo(request).refresh_renewals(gallery_id=payload.gallery_id)
+    return RenewalRefreshOut(
+        refreshed_pairs=[
+            RenewalRefreshedPairOut(**pair) for pair in result["refreshed_pairs"]
+        ],
+        computed_at=result["computed_at"],
+    )
 
 
 # ---------------------------------------------------------------------------

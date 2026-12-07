@@ -81,6 +81,38 @@ def covers(
     return not coverage_gaps(intervals, window_start, window_end)
 
 
+def first_missing_date(
+    intervals: Sequence[tuple[date, date]],
+    check_date: date,
+    deadline: date,
+) -> date | None:
+    """从核对日起，第一段许可覆盖结束后第一个缺许可的日期（含核对日判断）。
+
+    业务口径（续签催办清单）：
+
+    * 核对日当天必须仍在许可覆盖内，否则该馆 / 图不进清单（返回 ``None``）；
+    * 许可重叠或到期次日接上都算连续（区间先经 :func:`merge_intervals` 合并）；
+    * 返回核对日之后第一个未被覆盖的日期；该日期晚于催办截止日则返回 ``None``
+      （截止日当天断档仍需列出）。
+    """
+    merged = merge_intervals(intervals)
+    if not any(seg_start <= check_date <= seg_end for seg_start, seg_end in merged):
+        return None
+
+    cursor = check_date
+    for seg_start, seg_end in merged:
+        if seg_end < cursor:
+            continue
+        if seg_start > cursor:
+            # cursor 即第一个缺许可日（合并后相邻区间已接续，不会走到这里，
+            # 保留分支以明确语义并防御未合并输入）。
+            return cursor if cursor <= deadline else None
+        cursor = seg_end + timedelta(days=1)
+        if cursor > deadline:
+            return None
+    return cursor if cursor <= deadline else None
+
+
 # ---------------------------------------------------------------------------
 # 排期
 # ---------------------------------------------------------------------------
